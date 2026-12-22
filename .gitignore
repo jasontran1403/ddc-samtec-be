@@ -1,0 +1,34 @@
+### Maven ###
+target/
+!.mvn/wrapper/maven-wrapper.jar
+!**/src/main/**/target/
+!**/src/test/**/target/
+
+### IntelliJ IDEA ###
+.idea/
+*.iws
+*.iml
+*.ipr
+
+### Eclipse / VSCode ###
+.classpath
+.project
+.settings/
+.vscode/
+
+### Build logs / runtime ###
+logs/
+*.log
+
+### Local ###
+.env
+.env.local
+application-local.properties
+
+### OS ###
+.DS_Store
+Thumbs.db
+
+### Keep ###
+!.mvn/
+!.mvn/wrapper/

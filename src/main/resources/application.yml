@@ -1,0 +1,193 @@
+# ══════════════════════════════════════════════════════════════════════
+#  DDC Samtec backend — application.yml ĐẦY ĐỦ
+#  Khớp 100% với @ConfigurationProperties + @Value trong code.
+#  Sửa password + base-dir trước khi chạy. Anthropic key set qua env.
+# ══════════════════════════════════════════════════════════════════════
+
+server:
+  port: 9669
+  error:
+    include-message: always
+    include-stacktrace: on_param
+  tomcat:
+    max-http-form-post-size: 500MB
+    max-swallow-size: 500MB
+  servlet:
+    session:
+      timeout: 30m
+
+spring:
+  # ─────────────── Database (MySQL) ───────────────
+  # Tạo DB trước khi chạy:
+  #   CREATE DATABASE ddc_reconcile CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+  datasource:
+    url: jdbc:mysql://localhost:3306/ddc_reconcile?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Ho_Chi_Minh&characterEncoding=UTF-8&useUnicode=true
+    username: root
+    password: Hai14031993@@@
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: 15
+      minimum-idle: 3
+      connection-timeout: 30000
+      idle-timeout: 600000
+      max-lifetime: 1800000
+
+  # ─────────────── JPA / Hibernate ───────────────
+  # Bỏ `dialect: MySQLDialect` — Hibernate 6 tự detect (deprecation HHH90000025).
+  jpa:
+    hibernate:
+      ddl-auto: update
+    open-in-view: false
+    show-sql: false
+    properties:
+      hibernate:
+        format_sql: true
+        jdbc:
+          batch_size: 25
+        order_inserts: true
+        order_updates: true
+
+  # ─────────────── File upload limits ───────────────
+  servlet:
+    multipart:
+      enabled: true
+      max-file-size: 100MB
+      max-request-size: 500MB
+      file-size-threshold: 10MB
+
+  # ─────────────── Jackson (JSON output) ───────────────
+  jackson:
+    serialization:
+      indent-output: false
+      write-dates-as-timestamps: false
+    default-property-inclusion: non_null
+    time-zone: Asia/Ho_Chi_Minh
+
+  # ─────────────── Scheduling + async ───────────────
+  task:
+    scheduling:
+      pool:
+        size: 4
+    execution:
+      pool:
+        core-size: 8
+        max-size: 16
+        queue-capacity: 100
+      thread-name-prefix: ddc-async-
+
+  # ─────────────── DevTools (hot reload trong IntelliJ) ───────────────
+  devtools:
+    restart:
+      enabled: true
+    livereload:
+      enabled: false
+
+# ══════════════════════════════════════════════════════════════════════
+# DDC CUSTOM CONFIG — tất cả @ConfigurationProperties classes
+# ══════════════════════════════════════════════════════════════════════
+
+ddc:
+  # ─── Anthropic (AnthropicProperties.java trong com/ddc/reconcile/ai/) ───
+  # Set api-key qua env tránh commit:
+  #   PowerShell: $env:DDC_ANTHROPIC_API_KEY = "sk-ant-xxx"
+  #   IntelliJ Run Config → Environment variables
+  anthropic:
+    api-key: ${DDC_ANTHROPIC_API_KEY:}
+    base-url: https://api.anthropic.com
+    version: "2023-06-01"
+    # Model: haiku rẻ hơn nhưng scan nhiều mẫu dễ sai; sonnet chính xác hơn
+    # Switch bằng env DDC_ANTHROPIC_MODEL=claude-sonnet-5-5 nếu cần
+    model: ${DDC_ANTHROPIC_MODEL:claude-haiku-5-5}
+    # Số trang tối đa mỗi file gửi AI (invoice SAMTEC có thể >10 trang)
+    max-pages: 12
+    # DPI render PDF → ảnh (cao hơn = scan rõ hơn, bbox chính xác hơn, tốn token hơn)
+    dpi: 170
+    # max_tokens cho model output — đặt cao để thinking + tool output đủ chỗ
+    max-tokens: 24000
+    # Effort suy nghĩ: low/medium/high/xhigh/max. Trích xuất đơn giản → "low" đủ dùng + rẻ.
+    effort: low
+    # Chu kỳ poll batch status (giây)
+    poll-seconds: 10
+    # Timeout batch tối đa (phút)
+    timeout-minutes: 60
+    # Đơn giá USD/1 triệu token (Claude Haiku 5.5)
+    price-input-per-mtok: 0.10
+    price-output-per-mtok: 0.50
+    # Batch API discount (50%)
+    batch-discount: 0.5
+
+  # ─── Auth (AuthProperties.java trong com/ddc/reconcile/auth/) ───
+  # Sinh JWT secret:
+  #   Mac: openssl rand -base64 48
+  #   PowerShell: [Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(48))
+  auth:
+    jwt-secret: ${DDC_JWT_SECRET:r98RDUD0t/K4bFuof921XtcbCV09X9ROah1YemkTeZ1vh7h8meEoGI++qRoPWnjw}
+    jwt-expiry-hours: 168
+    seed-admin-username: admin
+    seed-admin-password: admin123
+
+  # ─── Storage (StorageProperties.java) ★ BẮT BUỘC ★ ───
+  # Thư mục gốc chứa cache PDF + uploads + processed data.
+  # Sẽ được tạo tự động lúc start (Files.createDirectories).
+  #
+  # Default: ${user.home}/ddc-samtec-be/storage
+  #   - Trên Windows: C:\Users\<username hiện tại>\ddc-samtec-be\storage
+  #   - Trên Mac: /Users/<username>/ddc-samtec-be/storage
+  #   - Trên Linux: /home/<username>/ddc-samtec-be/storage
+  # → AUTO DETECT user, KHÔNG hardcode "jason" hay "haing". Mỗi máy ra mỗi path của user máy đó.
+  #
+  # Override: set env DDC_STORAGE_BASE_DIR=C:\path\khác
+  storage:
+    base-dir: ${DDC_STORAGE_BASE_DIR:${user.home}/ddc-samtec-be/storage}
+
+  # ─── Upload (UploadProperties.java) ───
+  upload:
+    session-ttl-minutes: 120
+
+  # ─── Reconcile / retry (ReconcileProperties.java) ───
+  reconcile:
+    auto-retry: false
+    max-retries: 3
+
+  # ─── LibreOffice path cho PdfConversionService (@Value mặc định rỗng) ───
+  # Để trống → tìm soffice trong PATH.
+  # Trên Windows thường ở: C:/Program Files/LibreOffice/program/soffice.exe
+  # Nếu chưa cài LibreOffice: tải ở https://www.libreoffice.org/download/
+  libreoffice:
+    path: ""
+
+# ─── ECUS local storage (@Value với default ./ecus_storage) ───
+ecus:
+  storage:
+    dir: ./ecus_storage
+
+# ─── CORS (@Value trong SecurityConfig đọc app.cors.allowed-origins) ───
+app:
+  cors:
+    allowed-origins: http://localhost:*,http://localhost:5173,https://ghoul-helpful-salmon.ngrok-free.app
+
+# ─────────────── Logging ───────────────
+logging:
+  level:
+    root: INFO
+    com.ddc.reconcile: DEBUG
+    org.hibernate.SQL: INFO
+    org.springframework.web: INFO
+    org.springframework.security: INFO
+  pattern:
+    console: "%d{HH:mm:ss.SSS} %-5level [%thread] %logger{36} - %msg%n"
+  # File log — bỏ comment nếu muốn ghi ra file
+  # file:
+  #   name: logs/ddc-reconcile.log
+  #   max-size: 10MB
+  #   max-history: 7
+
+# ─────────────── Spring Boot Actuator (optional — monitor) ───────────────
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: when-authorized

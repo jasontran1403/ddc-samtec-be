@@ -91,6 +91,24 @@ public class EcusBatchController {
         return ResponseEntity.ok(batchService.getBatchDetail(id));
     }
 
+    /**
+     * Patch 37.37: Hủy 1 batch đang chạy trên Anthropic.
+     * Tool gọi khi user bấm Ngưng để không consume tiếp AI credits.
+     * Fire-and-forget: trả OK ngay, broadcast job_done qua WS để tool reset UI.
+     */
+    @PostMapping("/batch/{id}/cancel")
+    public ResponseEntity<?> cancelBatch(@PathVariable("id") Long id) {
+        try {
+            Map<String, Object> result = batchService.cancelBatch(id);
+            return ResponseEntity.ok(result);
+        } catch (Exception e) {
+            log.error("Cancel batch {} fail", id, e);
+            return ResponseEntity.internalServerError().body(Map.of(
+                    "success", false, "message", "Cancel lỗi: " + e.getMessage()
+            ));
+        }
+    }
+
     /** Get status của 1 invoice (dùng cho recovery sau khi tool restart) */
     @GetMapping("/status")
     public ResponseEntity<?> getStatus(@RequestParam("inv") String invoiceNo) {
@@ -101,10 +119,10 @@ public class EcusBatchController {
     @GetMapping("/data")
     public ResponseEntity<?> getData(@RequestParam("inv") String invoiceNo) {
         return batchService.getInvoiceData(invoiceNo)
-            .map(dto -> ResponseEntity.ok((Object) dto))
-            .orElseGet(() -> ResponseEntity.status(404).body(Map.of(
-                "success", false, "message", "Chưa có AI data"
-            )));
+                .map(dto -> ResponseEntity.ok((Object) dto))
+                .orElseGet(() -> ResponseEntity.status(404).body(Map.of(
+                        "success", false, "message", "Chưa có AI data"
+                )));
     }
 
     /** Xoá 1 invoice (chỉ owner). Clean cả file storage. */
@@ -114,13 +132,13 @@ public class EcusBatchController {
             boolean ok = batchService.deleteInvoice(invoiceNo);
             if (!ok) {
                 return ResponseEntity.status(404).body(Map.of(
-                    "success", false, "message", "Không tìm thấy invoice"
+                        "success", false, "message", "Không tìm thấy invoice"
                 ));
             }
             return ResponseEntity.ok(Map.of("success", true));
         } catch (RuntimeException e) {
             return ResponseEntity.status(403).body(Map.of(
-                "success", false, "message", e.getMessage()
+                    "success", false, "message", e.getMessage()
             ));
         }
     }

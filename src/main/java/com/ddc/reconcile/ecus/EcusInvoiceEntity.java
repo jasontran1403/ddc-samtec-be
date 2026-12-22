@@ -5,6 +5,15 @@ import lombok.*;
 
 import java.time.Instant;
 
+/**
+ * Entity lưu 1 invoice trong batch ECUS.
+ *
+ * Patch 37.32: Thêm 2 cột cho IMPORT:
+ *   - ma_loai_hinh: parse từ tên xlsx (E11, B11, G21...) — do Rust gửi.
+ *   - extra_files_json: JSON array [{role,path}] các file phụ (AWB, NOTICE)
+ *     ngoài pdf_stored_path (= SCI với IMPORT, = file merged với EXPORT).
+ * JPA `ddl-auto: update` tự add column nullable.
+ */
 @Entity
 @Table(name = "ecus_invoice", indexes = {
         @Index(name = "idx_ecus_inv_no", columnList = "invoiceNo", unique = true),
@@ -34,7 +43,7 @@ public class EcusInvoiceEntity {
     private String folderName;
 
     @Column(nullable = false, length = 500)
-    private String pdfStoredPath;
+    private String pdfStoredPath;     // MAIN: EXPORT = merged file; IMPORT = SCI
 
     @Column(length = 500)
     private String xlsxStoredPath;
@@ -52,15 +61,9 @@ public class EcusInvoiceEntity {
     private Long ownerId;
 
     // ===== Batch tracking =====
-
-    /** FK → ecus_batch.id (NULL = sync mode / chưa gán batch) */
     @Column
     private Long batchId;
 
-    /**
-     * custom_id gửi lên Anthropic Batches API để map response về invoice.
-     * Convention: "inv-{entityId}". Set khi submit batch.
-     */
     @Column(length = 50)
     private String batchCustomId;
 
@@ -71,6 +74,20 @@ public class EcusInvoiceEntity {
     private Instant updatedAt;
 
     private Instant processedAt;
+
+    // ────── Patch 37.32: IMPORT support ──────
+    /** Mã loại hình nhập khẩu (E11, B11, G21...). NULL với EXPORT. */
+    @Column(length = 10)
+    private String maLoaiHinh;
+
+    /**
+     * JSON array các file phụ ngoài pdfStoredPath:
+     *   [{"role":"AWB","path":"/.../awb.pdf"},{"role":"NOTICE","path":"/.../tbhd.docx"}]
+     * NULL với EXPORT (chỉ có 1 file merged = pdfStoredPath).
+     * Dùng TEXT vì danh sách ngắn (tối đa 2-3 file).
+     */
+    @Column(columnDefinition = "TEXT")
+    private String extraFilesJson;
 
     @PrePersist
     void onCreate() {

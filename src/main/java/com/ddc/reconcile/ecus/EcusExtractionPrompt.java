@@ -19,8 +19,14 @@ public final class EcusExtractionPrompt {
         Extract these fields from the attached document and emit via the tool.
 
         Rules:
-        - carrier: one of "UPS", "DHL", "FEDEX". Detect from "UPS SAVER" / "UPSWWSAVE",
-          "DHL EXPRESS", "FEDEX" in document text.
+        - carrier: one of "UPS", "DHL", "FEDEX". Detect by looking for THESE exact
+          text markers anywhere in the document (case-insensitive):
+            * "UPS SAVER"              -> carrier = "UPS"
+            * "DHL Billing Service: DTU" (or just "DHL Billing Service") -> carrier = "DHL"
+            * "FedEx Express"          -> carrier = "FEDEX"
+          If the document matches none of these three markers, still pick the
+          closest match by overall branding (UPS / DHL / FedEx logo or header),
+          but the three markers above are the primary signal.
         - so_van_don: "Tracking #" or "Lead Tracking Number". REMOVE ALL SPACES.
           e.g. "1Z 403 V18 04 0416 2018" -> "1Z403V180404162018".
         - nguoi_nk_ten: Importer name from invoice header "SHIP FROM" is the EXPORTER
