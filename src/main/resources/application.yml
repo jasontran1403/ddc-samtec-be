@@ -127,18 +127,19 @@ ddc:
     seed-admin-password: admin123
 
   # ─── Storage (StorageProperties.java) ★ BẮT BUỘC ★ ───
-  # Thư mục gốc chứa cache PDF + uploads + processed data.
+  # Thư mục gốc chứa data (u<id>/Nhap-khau, u<id>/Xuat-khau, .meta, .staging, ...).
   # Sẽ được tạo tự động lúc start (Files.createDirectories).
   #
-  # Default: ${user.home}/ddc-samtec-be/storage
-  #   - Trên Windows: C:\Users\<username hiện tại>\ddc-samtec-be\storage
-  #   - Trên Mac: /Users/<username>/ddc-samtec-be/storage
-  #   - Trên Linux: /home/<username>/ddc-samtec-be/storage
-  # → AUTO DETECT user, KHÔNG hardcode "jason" hay "haing". Mỗi máy ra mỗi path của user máy đó.
+  # Patch 37.63: Chuyển về Desktop\Doi-chieu-du-lieu để user dễ truy cập + đỡ lẫn
+  # với các file khác trong home dir. ${user.home} auto-detect user máy hiện tại:
+  #   - Windows: C:\Users\<user hiện tại>\Desktop\Doi-chieu-du-lieu
+  #   - Mac:     /Users/<user hiện tại>/Desktop/Doi-chieu-du-lieu
+  #   - Linux:   /home/<user hiện tại>/Desktop/Doi-chieu-du-lieu
+  # Đổi máy không cần sửa config — tự chạy đúng user.
   #
-  # Override: set env DDC_STORAGE_BASE_DIR=C:\path\khác
+  # Override tay: set env DDC_STORAGE_BASE_DIR=D:\path\khac (ưu tiên env > default).
   storage:
-    base-dir: ${DDC_STORAGE_BASE_DIR:${user.home}/ddc-samtec-be/storage}
+    base-dir: ${DDC_STORAGE_BASE_DIR:${user.home}/Desktop/Doi-chieu-du-lieu}
 
   # ─── Upload (UploadProperties.java) ───
   upload:
@@ -162,9 +163,17 @@ ecus:
     dir: ./ecus_storage
 
 # ─── CORS (@Value trong SecurityConfig đọc app.cors.allowed-origins) ───
+# Patch 37.63: Thêm domain production FE.
+#  - localhost:*            → Vite dev server, IntelliJ run
+#  - *.ngrok-free.app       → tunnel dev khi backend ở nhà, FE ở ngrok
+#  - *.original-taste.vn    → wildcard cho mọi subdomain prod (tools / api / staging / ...)
+#  - original-taste.vn      → naked domain (không subdomain)
+# Thêm domain mới ở cuối, cách nhau bằng dấu phẩy, KHÔNG space. Pattern dùng `*`
+# chỉ match 1 segment subdomain — vd `*.original-taste.vn` match `tools.original-taste.vn`
+# nhưng KHÔNG match `a.b.original-taste.vn` (nếu cần thì thêm thêm pattern `*.*.original-taste.vn`).
 app:
   cors:
-    allowed-origins: http://localhost:*,http://localhost:5173,https://ghoul-helpful-salmon.ngrok-free.app
+    allowed-origins: http://localhost:*,http://localhost:5173,https://ghoul-helpful-salmon.ngrok-free.app,https://*.ngrok-free.app,https://tools.original-taste.vn,https://*.original-taste.vn,https://original-taste.vn
 
 # ─────────────── Logging ───────────────
 logging:
