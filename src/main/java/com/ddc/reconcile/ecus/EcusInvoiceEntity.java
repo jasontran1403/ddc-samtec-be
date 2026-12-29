@@ -54,6 +54,15 @@ public class EcusInvoiceEntity {
     @Column(columnDefinition = "TEXT")
     private String aiDataJson;
 
+    /**
+     * HANDOFF v5 (Phase #5): kết quả PaddleOCR cho chứng từ SCAN (AWB) — text + tọa độ
+     * chuẩn hoá 0..1. Dạng: {"AWB":{"width":..,"height":..,"words":[{"text","box_norm","cy"}...]}}.
+     * Reconcile dựng OcrWordIndex từ đây để fuzzy-match giá trị AI → bbox highlight.
+     * NULL khi chưa chạy/không có AWB.
+     */
+    @Column(columnDefinition = "TEXT")
+    private String ocrJson;
+
     @Column(columnDefinition = "TEXT")
     private String errorMessage;
 
@@ -66,6 +75,17 @@ public class EcusInvoiceEntity {
 
     @Column(length = 50)
     private String batchCustomId;
+
+    /**
+     * HANDOFF v5: version của DATA invoice — tăng mỗi lần user GHI ĐÈ (upload lại
+     * cùng folder lên invoice đã có data / đã/đang xử lý AI). batchCustomId được
+     * nhúng version này ("inv-{id}-v{dataVersion}") nên kết quả batch AI của lần
+     * upload CŨ (nếu còn in-flight) trả về với custom_id version cũ sẽ KHÔNG còn
+     * match entity (đã mang version mới) → bị DISCARD, không đạp lên data mới.
+     */
+    @Column(nullable = false)
+    @Builder.Default
+    private Integer dataVersion = 1;
 
     @Column(nullable = false)
     private Instant createdAt;
@@ -88,6 +108,28 @@ public class EcusInvoiceEntity {
      */
     @Column(columnDefinition = "TEXT")
     private String extraFilesJson;
+
+    /**
+     * Patch 37.63.31: Số tờ khai do ECUS5 sinh ra sau khi WORKER tạo tờ khai xong.
+     * Null khi chưa có (status != done, hoặc done nhưng không đọc được STT).
+     */
+    @Column(length = 50)
+    private String soToKhai;
+
+    // ────── HANDOFF v5 (M4 — B-M4-1): khóa invoice khi tạo tờ khai ──────
+    /**
+     * TRUE khi USER đã bấm "Tạo tờ khai" và invoice đang nằm trong queue WORKER
+     * (hoặc đang chạy ECUS). Dùng để KHÓA tick/untick ở UI USER + tránh gửi lại.
+     * Rollback về false khi Ngưng hoặc tạo xong.
+     * (Trạng thái "chờ làm/đang làm/xong/lỗi" dùng lại cột `status`: ready/ecus_processing/done/error.)
+     */
+    @Column(nullable = false, columnDefinition = "BOOLEAN DEFAULT FALSE")
+    @Builder.Default
+    private boolean lockedForProcessing = false;
+
+    /** Worker (user id) đang/đã nhận xử lý invoice này. NULL khi chưa ai nhận. */
+    @Column
+    private Long claimedByWorkerId;
 
     @PrePersist
     void onCreate() {

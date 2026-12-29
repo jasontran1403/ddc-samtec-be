@@ -54,6 +54,12 @@ public class EcusBatchRunner {
     private final EcusBatchRepository batchRepo;
     private final EcusInvoiceRepository invoiceRepo;
     private final EcusWebSocketHandler wsHandler;
+    // Patch 37.63: tạo notification cho user khi batch done (offline persistence).
+    private final com.ddc.reconcile.notification.UserNotificationService notifSvc;
+    // HANDOFF v5 (M3): build HANG NHAP/XUAT.xlsx từ dòng hàng AI + master_data.
+    private final EcusXlsxBuildService xlsxBuilder;
+    // HANDOFF v5 (Phase #5): OCR AWB song song với batch AI → lấy tọa độ cho reconcile.
+    private final OcrClient ocrClient;
     private final ObjectMapper om = new ObjectMapper();
 
     private final HttpClient http = HttpClient.newBuilder()
@@ -79,6 +85,23 @@ public class EcusBatchRunner {
             if (invoices.isEmpty()) throw new RuntimeException("Batch rỗng");
 
             log.info("Submit batch id={} với {} invoices → Anthropic", batchId, invoices.size());
+
+            // HANDOFF v5 (Phase #5): bắn OCR AWB SONG SONG (thread riêng) — không chặn submit AI.
+            // Reconcile đọc ocr_json lúc mở; nếu OCR chưa xong/kịp thì field AWB tạm chưa có bbox.
+            for (EcusInvoiceEntity inv : invoices) {
+                Long invId = inv.getId();
+                if ("IMPORT".equalsIgnoreCase(inv.getFlow())) {
+                    // IMPORT: OCR file AWB (scan) → bbox cho reconcile.
+                    Thread t = new Thread(() -> ocrClient.ocrAndStore(invId), "ocr-" + invId);
+                    t.setDaemon(true);
+                    t.start();
+                } else {
+                    // EXPORT (Cách B): OCR bundle scan → phân loại trang → bbox CARRIER + MAIN.
+                    Thread t = new Thread(() -> ocrClient.ocrAndStoreExport(invId), "ocr-xk-" + invId);
+                    t.setDaemon(true);
+                    t.start();
+                }
+            }
 
             ArrayNode requests = om.createArrayNode();
             int renderErrors = 0;
@@ -174,7 +197,9 @@ public class EcusBatchRunner {
 
         ObjectNode params = om.createObjectNode();
         params.put("model", props.getModel());
-        params.put("max_tokens", 2048);
+        // HANDOFF v5 (M3): thêm trích xuất danh sách dòng hàng (items[]) → cần nhiều token
+        // output hơn (2048 cũ dễ bị cắt khi invoice nhiều dòng).
+        params.put("max_tokens", 8192);
         params.put("system", isImport ? EcusExtractionPromptImport.SYSTEM
                 : EcusExtractionPrompt.SYSTEM);
 
@@ -440,9 +465,14 @@ public class EcusBatchRunner {
     private void emitJobDone(Long batchId, String extraMessageForUnknown) {
         List<EcusInvoiceEntity> all = invoiceRepo.findByBatchId(batchId);
         List<Map<String, Object>> invoicesList = new ArrayList<>(all.size());
+        // Patch 37.63: Group theo owner để tạo notification mỗi user.
+        Map<Long, List<EcusInvoiceEntity>> byOwner = new LinkedHashMap<>();
+
         for (EcusInvoiceEntity inv : all) {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("invoice_no", inv.getInvoiceNo());
+            // Patch 37.63: owner_id gắn vào từng item → USER tool filter local
+            if (inv.getOwnerId() != null) m.put("owner_id", inv.getOwnerId());
 
             String st = inv.getStatus();
             if (!"done".equals(st) && !"error".equals(st)) {
@@ -461,8 +491,39 @@ public class EcusBatchRunner {
                 m.put("message", inv.getErrorMessage());
             }
             invoicesList.add(m);
+
+            if (inv.getOwnerId() != null) {
+                byOwner.computeIfAbsent(inv.getOwnerId(), k -> new ArrayList<>()).add(inv);
+            }
         }
-        wsHandler.broadcastJobDone(batchId, invoicesList);
+
+        // Nếu batch thuộc 1 user duy nhất → gắn ownerId vào event để USER tool filter nhanh.
+        Long singleOwner = byOwner.size() == 1 ? byOwner.keySet().iterator().next() : null;
+        wsHandler.broadcastJobDone(batchId, singleOwner, invoicesList);
+
+        // Patch 37.63: Lưu notification cho từng user (để lần sau login thấy nếu offline).
+        for (Map.Entry<Long, List<EcusInvoiceEntity>> e : byOwner.entrySet()) {
+            Long userId = e.getKey();
+            List<EcusInvoiceEntity> invs = e.getValue();
+            int succ = 0, err = 0, warn = 0;
+            List<Long> ids = new ArrayList<>(invs.size());
+            for (EcusInvoiceEntity inv : invs) {
+                ids.add(inv.getId());
+                String st = inv.getStatus();
+                // Patch 37.63.43: "ready" = AI xong thành công (chờ WORKER tạo tờ khai).
+                // "done" = sau khi WORKER tạo tờ khai. Cả 2 đều tính succ ở notification
+                // "AI trích xuất xong" (trước đó chỉ đếm done → luôn hiện 0 hồ sơ).
+                if ("ready".equals(st) || "done".equals(st)) succ++;
+                else if ("error".equals(st)) err++;
+                else if ("warning".equals(st)) warn++;
+            }
+            try {
+                notifSvc.createBatchDone(userId, batchId, succ, err, warn, ids);
+            } catch (Exception ex) {
+                log.warn("Create notification fail user={} batch={}: {}",
+                        userId, batchId, ex.getMessage());
+            }
+        }
     }
 
     private void handleResultLine(String jsonLine) throws Exception {
@@ -470,7 +531,12 @@ public class EcusBatchRunner {
         String customId = root.path("custom_id").asText();
         EcusInvoiceEntity inv = invoiceRepo.findByBatchCustomId(customId).orElse(null);
         if (inv == null) {
-            log.warn("Không tìm thấy invoice với custom_id={}", customId);
+            // HANDOFF v5: custom_id nhúng dataVersion ("inv-{id}-v{n}"). Nếu invoice đã bị
+            // GHI ĐÈ (user upload lại folder) → dataVersion tăng → batchCustomId mới. Kết quả
+            // batch của lần upload CŨ trả về với custom_id version cũ sẽ KHÔNG match → DISCARD
+            // (đúng ý: data folder cũ không được cập nhật cho invoice đã ghi đè).
+            log.warn("DISCARD kết quả batch custom_id={} — invoice đã ghi đè (version mới) "
+                    + "hoặc đã xóa. Bỏ qua, không cập nhật data.", customId);
             return;
         }
 
@@ -545,7 +611,24 @@ public class EcusBatchRunner {
 
         String aiJson = om.writeValueAsString(dto);
         inv.setAiDataJson(aiJson);
-        inv.setStatus("done");
+
+        // ───── HANDOFF v5 (M3 — B-M3-4/5/6): build HANG NHAP/XUAT.xlsx ngay sau AI ─────
+        // Lookup master_data theo flow; thiếu HS code → mark invoice error, KHÔNG build.
+        EcusXlsxBuildService.BuildResult br = xlsxBuilder.build(inv, dto);
+        if (!br.ok()) {
+            inv.setStatus("error");
+            inv.setErrorMessage(br.error());
+            inv.setProcessedAt(Instant.now());
+            invoiceRepo.save(inv);
+            log.warn("Invoice {} không build được xlsx: {}", inv.getInvoiceNo(), br.error());
+            return;
+        }
+        inv.setXlsxStoredPath(br.xlsxPath());
+
+        // Patch 37.63.16: AI xong = "ready" (CHƯA phải "done"). "done" chỉ dùng khi
+        // WORKER chạy ECUS automation xong + có số tờ khai. Trước đây dùng "done" cho
+        // AI xong gây hiểu nhầm UI hiển thị "Đã tạo tờ khai thành công" ngay sau AI.
+        inv.setStatus("ready");
         inv.setProcessedAt(Instant.now());
         invoiceRepo.save(inv);
     }

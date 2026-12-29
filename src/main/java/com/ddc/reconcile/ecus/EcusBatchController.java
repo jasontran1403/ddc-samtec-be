@@ -63,7 +63,12 @@ public class EcusBatchController {
                 filesByPartName.put(entry.getKey(), entry.getValue());
             }
 
-            EcusBatchService.BatchCreateResult r = batchService.createBatch(flow, items, filesByPartName);
+            // Patch 37.63.18: query param `?autostart=true|false`. Default FALSE
+            // (USER upload = chỉ lưu file, KHÔNG tự chạy AI). WORKER sẽ trigger sau.
+            String autostartParam = req.getParameter("autostart");
+            boolean autostart = "true".equalsIgnoreCase(autostartParam);
+            EcusBatchService.BatchCreateResult r =
+                    batchService.createBatch(flow, items, filesByPartName, autostart);
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("success", true);
             resp.put("batch_id", r.batchId());

@@ -78,6 +78,8 @@ public class SecurityConfig {
                         .requestMatchers("/api/admin/**").hasRole("ADMIN")
                         // WORKER endpoint (Patch 37.63): WORKER co quyen scan all users
                         .requestMatchers("/api/worker/**").hasAnyRole("WORKER", "ADMIN")
+                        // USER endpoint (Patch 37.63): bat ky user da dang nhap deu goi duoc
+                        .requestMatchers("/api/user/**").authenticated()
                         .anyRequest().authenticated())
                 .exceptionHandling(e -> e
                         .authenticationEntryPoint((req, res, ex) -> writeJson(res, 401, "Chưa đăng nhập"))
@@ -102,6 +104,9 @@ public class SecurityConfig {
         if (!patterns.contains("https://*.ngrok.app")) patterns.add("https://*.ngrok.app");
         if (!patterns.contains("http://localhost:*")) patterns.add("http://localhost:*");
         if (!patterns.contains("http://127.0.0.1:*")) patterns.add("http://127.0.0.1:*");
+        // Patch 37.63: FE production domain (original-taste.vn + subdomains)
+        if (!patterns.contains("https://*.original-taste.vn")) patterns.add("https://*.original-taste.vn");
+        if (!patterns.contains("https://original-taste.vn")) patterns.add("https://original-taste.vn");
         c.setAllowedOriginPatterns(patterns);
         c.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH", "HEAD"));
         // "*" cho header Authorization + ngrok-skip-browser-warning + content-type ...

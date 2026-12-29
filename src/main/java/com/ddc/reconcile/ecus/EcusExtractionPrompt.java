@@ -52,6 +52,19 @@ public final class EcusExtractionPrompt {
         - ngay_hoa_don: "Ship Date" / "Invoice Date" on commercial invoice header.
           REFORMAT from "2026-12-16" (or any format like "Dec 16, 2026", "16/12/2026")
           to "dd/MM/yyyy" format. e.g. "2026-12-16" -> "16/12/2026"
+
+        LINE ITEMS (danh sach dong hang): extract EVERY product row from the invoice into
+        an array `items`. For EACH row return:
+          - part_number: the product/part code on that row (e.g. "SFM-115-02-SM-D-A-TR").
+          - description_of_goods: the goods description for that row (e.g. "PRINTED CIRCUIT
+            CONNECTOR"). For EXPORT this is the LOOKUP KEY — copy it exactly as printed.
+          - so_luong: the Quantity on that SAME row (number, drop PCS/PCE unit).
+          - don_gia: the Unit Price on that SAME row (number).
+          - currency: currency code of the prices (e.g. "USD").
+          - tri_gia: the Total Price on that SAME row (right-most money column, number).
+          - xuat_xu: the Country of Origin / COO on that SAME row (US/CN/MY/TW/JP...),
+            NOT the License #/ECCN #.
+        Keep each row's values with its OWN part. Return EVERY row.
         """;
 
     /**
@@ -85,6 +98,23 @@ public final class EcusExtractionPrompt {
               "type": "string",
               "description": "Ship/Invoice date in dd/MM/yyyy format",
               "pattern": "^[0-9]{2}/[0-9]{2}/[0-9]{4}$"
+            },
+            "items": {
+              "type": "array",
+              "description": "Every product row from the invoice",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "part_number":          {"type": ["string","null"]},
+                  "description_of_goods": {"type": "string"},
+                  "so_luong":             {"type": "number"},
+                  "don_gia":              {"type": ["number","null"]},
+                  "currency":             {"type": ["string","null"]},
+                  "tri_gia":              {"type": ["number","null"]},
+                  "xuat_xu":              {"type": ["string","null"]}
+                },
+                "required": ["description_of_goods","so_luong"]
+              }
             }
           },
           "required": [

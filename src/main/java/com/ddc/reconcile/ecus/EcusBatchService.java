@@ -28,6 +28,8 @@ public class EcusBatchService {
     private final EcusInvoiceRepository invoiceRepo;
     private final EcusBatchRepository batchRepo;
     private final EcusBatchRunner batchRunner;
+    // Patch 37.63.3: inject WS handler để broadcast new_upload event cho WORKER tool.
+    private final EcusWebSocketHandler wsHandler;
     private final ObjectMapper om = new ObjectMapper();
 
     @Value("${ecus.storage.dir:./ecus_storage}")
@@ -65,6 +67,14 @@ public class EcusBatchService {
 
     public BatchCreateResult createBatch(String flow, List<BatchItemInput> items,
                                          Map<String, MultipartFile> filesByPartName) throws IOException {
+        // Backward compat: default autostart=true (chạy AI ngay sau upload) — chỉ dùng
+        // bởi caller cũ. Caller mới gọi overload (flow, items, files, autostart).
+        return createBatch(flow, items, filesByPartName, true);
+    }
+
+    public BatchCreateResult createBatch(String flow, List<BatchItemInput> items,
+                                         Map<String, MultipartFile> filesByPartName,
+                                         boolean autostart) throws IOException {
         Long ownerId = AuthUtil.currentUserId();
         List<EcusInvoiceEntity> invoices = new ArrayList<>();
         List<String> skipped = new ArrayList<>();
@@ -83,29 +93,52 @@ public class EcusBatchService {
                 continue;
             }
 
-            // Duplicate check (unchanged)
+            // Duplicate check — HANDOFF v5: CHO PHÉP GHI ĐÈ có version-guard.
+            // USER chỉ gửi upload lại sau khi đã confirm ở dialog "Ghi đè?" trên tool.
+            //   - diffOwner  → CHẶN (hồ sơ của nhân viên khác).
+            //   - diffFolder → CHẶN (invoice_no này đã nằm ở folder khác).
+            //   - status="ecus_processing" (ĐANG tạo tờ khai, WORKER đang chiếm chuột)
+            //                → CHẶN tuyệt đối, không phá ngang.
+            //   - còn lại (uploaded/queued/ai_processing/ready/warning/done/error, có/không
+            //     aiDataJson) → GHI ĐÈ: thay file + reset status + xóa aiDataJson. Nếu invoice
+            //     đã có data / đã-đang xử lý thì BUMP dataVersion để kết quả batch AI của lần
+            //     upload CŨ (nếu còn in-flight) không đạp lên data mới (xem handleResultLine).
             Optional<EcusInvoiceEntity> existingOpt = invoiceRepo.findByInvoiceNo(it.tentativeInvoiceNo());
+            boolean bumpDataVersion = false;
             if (existingOpt.isPresent()) {
                 EcusInvoiceEntity existing = existingOpt.get();
                 boolean diffOwner = !Objects.equals(existing.getOwnerId(), ownerId);
                 boolean diffFolder = !Objects.equals(existing.getFolderName(), it.folderName());
-                if (diffOwner || diffFolder) {
+                String st = existing.getStatus() == null ? "" : existing.getStatus().toLowerCase();
+                boolean ecusRunning = "ecus_processing".equals(st);
+                boolean hasAiData = existing.getAiDataJson() != null
+                        && !existing.getAiDataJson().isBlank();
+                boolean nonFreshStatus = !st.isEmpty() && !"uploaded".equals(st);
+
+                if (diffOwner || diffFolder || ecusRunning) {
                     Map<String, Object> w = new LinkedHashMap<>();
                     w.put("invoice_no", it.tentativeInvoiceNo());
                     w.put("existing_folder", existing.getFolderName());
                     w.put("existing_status", existing.getStatus());
-                    w.put("message", diffOwner
-                            ? "đã có nhân viên khác xử lý"
-                            : String.format("đã có trong folder \"%s\" (status: %s)",
-                            existing.getFolderName(), existing.getStatus()));
+                    String msg;
+                    if (diffOwner)       msg = "đã có nhân viên khác xử lý — bỏ qua";
+                    else if (diffFolder) msg = String.format("đã có trong folder \"%s\" (status: %s) — bỏ qua",
+                            existing.getFolderName(), existing.getStatus());
+                    else                 msg = "đang tạo tờ khai (ecus_processing) — bỏ qua, thử lại sau khi xong";
+                    w.put("message", msg);
                     warnings.add(w);
-                    log.warn("Duplicate invoice: inv={} newOwner={} vs existingOwner={}",
-                            it.tentativeInvoiceNo(), ownerId, existing.getOwnerId());
+                    log.info("Dup skip: inv={} reason={} existingStatus={} hasAi={}",
+                            it.tentativeInvoiceNo(), msg, existing.getStatus(), hasAiData);
                     continue;
                 }
+                // Ghi đè lên invoice đã có data / đã-đang xử lý → cần đổi version.
+                bumpDataVersion = hasAiData || nonFreshStatus;
             }
 
-            Path dir = Paths.get(storageDir, flow.toLowerCase(), it.tentativeInvoiceNo());
+            // Patch 37.63.15: SHORTER storage layout — bỏ <flow>/ subdir vì invoice_no
+            // đã unique. Layout: ./ecus_storage/<invoice_no>/<filename>
+            // (Trước: ./ecus_storage/<flow>/<invoice_no>/<filename>)
+            Path dir = Paths.get(storageDir, it.tentativeInvoiceNo());
             Files.createDirectories(dir);
 
             // Store main file (role=SCI với IMPORT, role=MAIN với EXPORT - both go to pdfStoredPath)
@@ -144,9 +177,23 @@ public class EcusBatchService {
             entity.setFolderName(it.folderName());
             entity.setPdfStoredPath(mainPath.toString());
             entity.setCarrier(it.carrier());
-            entity.setStatus("queued");
+            // Patch 37.63.18: status phụ thuộc autostart:
+            //   - autostart=true  → "queued" (sẽ submit Anthropic ngay)
+            //   - autostart=false → "uploaded" (chỉ lưu file, chờ WORKER trigger)
+            entity.setStatus(autostart ? "queued" : "uploaded");
             entity.setErrorMessage(null);
             entity.setAiDataJson(null);
+            if (bumpDataVersion) {
+                int nv = (entity.getDataVersion() == null ? 1 : entity.getDataVersion()) + 1;
+                entity.setDataVersion(nv);
+                // Đổi batchCustomId NGAY (dựa id hiện có) để đóng cửa sổ stale: kết quả batch
+                // của lần upload cũ (custom_id version cũ) sẽ không còn match entity này.
+                if (entity.getId() != null) {
+                    entity.setBatchCustomId("inv-" + entity.getId() + "-v" + nv);
+                }
+                log.info("Ghi đè invoice={} → dataVersion={} (data cũ bị xóa, chờ trích xuất lại)",
+                        it.tentativeInvoiceNo(), nv);
+            }
             entity.setUpdatedAt(Instant.now());
             // Patch 37.32:
             entity.setMaLoaiHinh(it.maLoaiHinh());
@@ -168,20 +215,97 @@ public class EcusBatchService {
 
         for (EcusInvoiceEntity inv : invoices) {
             inv.setBatchId(batch.getId());
-            inv.setBatchCustomId("inv-" + inv.getId());
+            inv.setBatchCustomId("inv-" + inv.getId()
+                    + "-v" + (inv.getDataVersion() == null ? 1 : inv.getDataVersion()));
             invoiceRepo.save(inv);
         }
 
-        batchRunner.submitAsync(batch.getId());
+        // Patch 37.63.18: CHỈ submit AI khi autostart=true. Nếu false → file lưu
+        // storage + entity status="uploaded", chờ WORKER trigger qua endpoint riêng
+        // (POST /api/worker/invoices/submit).
+        if (autostart) {
+            batchRunner.submitAsync(batch.getId());
+        } else {
+            log.info("Batch id={} autostart=false → KHÔNG submit AI (chờ WORKER trigger)",
+                    batch.getId());
+        }
+
+        // Patch 37.63.3: Phát WS event new_upload → WORKER tool đang connect sẽ nhận
+        // (nếu scheduler Running + Sleeping → trigger scan sớm; nếu Running + job → chỉ
+        // log; Idle → chỉ log để user bấm Start). USER tool cũng nhận → refetch list.
+        try {
+            java.util.List<Long> invoiceIds = invoices.stream()
+                    .map(EcusInvoiceEntity::getId).toList();
+            wsHandler.broadcastNewUpload(ownerId, flow, invoiceIds,
+                    invoices.get(0).getFolderName());
+        } catch (Exception ex) {
+            log.warn("Broadcast new_upload fail (not critical): {}", ex.getMessage());
+        }
+
         return new BatchCreateResult(batch.getId(), null, invoices.size(), skipped, warnings);
     }
 
-    /** Resolve tên file lưu trên disk: ưu tiên fileName từ Rust, fallback originalFilename, fallback generic. */
+    /**
+     * Patch 37.63.18: WORKER trigger submit cho các invoice đã upload sẵn.
+     * KHÔNG re-upload file (file đã trên storage). Tạo EcusBatchEntity gộp +
+     * mark status "queued" + submitAsync. Trả về batchId.
+     *
+     * @param flow EXPORT | IMPORT
+     * @param invoices các invoice status="uploaded" cùng flow
+     * @param triggeredBy user id WORKER đang trigger (dùng làm batch ownerId để tracking)
+     */
+    public Long createSubmitBatchForExisting(String flow, List<EcusInvoiceEntity> invoices,
+                                             Long triggeredBy) {
+        if (invoices == null || invoices.isEmpty()) {
+            throw new IllegalArgumentException("Không có invoice để submit");
+        }
+        EcusBatchEntity batch = EcusBatchEntity.builder()
+                .status("created").invoiceCount(invoices.size()).ownerId(triggeredBy).build();
+        batchRepo.save(batch);
+        for (EcusInvoiceEntity inv : invoices) {
+            inv.setBatchId(batch.getId());
+            inv.setBatchCustomId("inv-" + inv.getId()
+                    + "-v" + (inv.getDataVersion() == null ? 1 : inv.getDataVersion()));
+            inv.setStatus("queued");
+            inv.setErrorMessage(null);
+            inv.setUpdatedAt(Instant.now());
+            invoiceRepo.save(inv);
+        }
+        // Broadcast new_upload lại để tool USER/WORKER thấy "Đang xử lý data" ngay
+        try {
+            java.util.List<Long> invoiceIds = invoices.stream()
+                    .map(EcusInvoiceEntity::getId).toList();
+            Long batchOwnerId = invoices.get(0).getOwnerId();
+            wsHandler.broadcastNewUpload(batchOwnerId, flow, invoiceIds,
+                    invoices.get(0).getFolderName());
+        } catch (Exception ignored) {}
+        // Kick AI
+        batchRunner.submitAsync(batch.getId());
+        log.info("WORKER triggered submit: batch={} flow={} invoices={} (triggeredBy user={})",
+                batch.getId(), flow, invoices.size(), triggeredBy);
+        return batch.getId();
+    }
+
+    /**
+     * Resolve tên file lưu trên disk: ưu tiên fileName từ Rust, fallback originalFilename,
+     * fallback generic. Patch 37.63.15: TRUNCATE tên nếu > 80 ký tự (OS limit + path readable).
+     * Giữ extension + prefix đầu + "_" + invNo.
+     */
     private static String resolveStoredName(MultipartFile mf, String declaredName, String invNo, int idx) {
-        if (declaredName != null && !declaredName.isBlank()) return declaredName;
-        String orig = mf.getOriginalFilename();
-        if (orig != null && !orig.isBlank()) return orig;
-        return invNo + "_" + idx;
+        String name = declaredName != null && !declaredName.isBlank() ? declaredName : mf.getOriginalFilename();
+        if (name == null || name.isBlank()) return invNo + "_" + idx;
+        return truncateFileName(name, 80);
+    }
+
+    /** Giữ {prefix}...{ext} nếu quá dài. maxLen là tổng ký tự cho phép. */
+    private static String truncateFileName(String name, int maxLen) {
+        if (name.length() <= maxLen) return name;
+        int dot = name.lastIndexOf('.');
+        String ext = (dot > 0 && dot >= name.length() - 10) ? name.substring(dot) : "";
+        String base = ext.isEmpty() ? name : name.substring(0, dot);
+        int keep = maxLen - ext.length() - 3; // "..." marker
+        if (keep < 10) keep = Math.max(1, maxLen - ext.length());
+        return base.substring(0, Math.min(keep, base.length())) + (ext.isEmpty() ? "" : ext);
     }
 
     public Optional<EcusBatchEntity> getBatch(Long id) { return batchRepo.findById(id); }

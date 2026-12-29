@@ -83,12 +83,13 @@ public final class EcusExtractionPromptImport {
 
         ─────────── FIELDS FROM Airway Bill (AWB) ───────────
 
-        - so_van_don: The waybill tracking number. Look for:
-             * "WAYBILL 12 6692 1773"     → "1266921773"
-             * "AWB No. 126 692 177 3"    → "1266921773"
-             * "Lead Tracking Number"
-          REMOVE ALL SPACES — the backend will strip again defensively but return a
-          clean number.
+        - so_van_don: The waybill tracking number ACTUALLY printed on THIS AWB. Look for a
+          label like "WAYBILL", "AWB No.", or "Lead Tracking Number" and read the digits next
+          to it, e.g. a line shown as "WAYBILL dd dddd dddd" or "AWB No. ddd ddd ddd d".
+          REMOVE ALL SPACES so you return a clean digit string.
+          ⚠ Read the REAL number on the image — do NOT output any example value; every
+          shipment has its own waybill number. (A matching "Lead Tracking Number" also appears
+          on the SCI; cross-check with it if unsure.)
 
         - tong_trong_luong_kg: The ACTUAL weight from the carrier's STAMP/SEAL on the AWB
           (typically a blue/red rectangle stamp labeled "Xác Nhận Trọng Lượng Lô Hàng"
@@ -96,12 +97,23 @@ public final class EcusExtractionPromptImport {
           Example: "331.5 Kgs" → 331.5
           DO NOT return the other weight printed in the body of the AWB — the STAMP wins.
           If no stamp is visible, fall back to the AWB body's "Wgt" value.
+          ⚠ IMPORT RULE: the gross weight MUST come ONLY from the AWB (stamp box first,
+          then AWB body). NEVER take the weight from the Commercial Invoice (SCI) or from
+          any other document, even if the SCI shows a Gross Weight.
 
-        - dia_diem_xep_hang: The ORIGIN port code from the AWB route. The AWB shows a
-          route like "MY-JHB-OJB-VN-SGN-NSG". Take the FIRST TWO segments and CONCAT
-          them without the dash:
-            "MY-JHB-OJB-VN-SGN-NSG" → "MYJHB"  (country code + origin airport code)
-          Uppercase, no spaces.
+        - dia_diem_xep_hang: The ORIGIN port/airport as a UN/LOCODE = 5 UPPERCASE letters
+          (2-letter COUNTRY code + 3-letter PORT/AIRPORT code), for the REAL place the
+          goods are shipped FROM, derived from the SHIPPER's address/city — NOT from the
+          carrier's internal routing/handling codes.
+          ⚠ Do NOT concatenate the first segments of a carrier routing string. Carrier
+          routing like "CR-SCR-SCG" is an INTERNAL DHL handling route and its codes are
+          NOT UN/LOCODEs — concatenating it gives a WRONG value (e.g. "CRSCR").
+          Instead, read the shipper's origin city/country and output its UN/LOCODE:
+            shipper in San José, Costa Rica  → "CRSJO"
+            shipper in Johor, Malaysia       → "MYJHB"
+            shipper in Penang, Malaysia      → "MYPEN"
+          If only an airport/city name is shown, map it to the standard UN/LOCODE for that
+          airport/city. Uppercase, exactly 5 letters, no spaces.
 
         ─────────── FIELDS FROM Arrival Notice (text) ───────────
 
@@ -113,11 +125,31 @@ public final class EcusExtractionPromptImport {
 
         - ngay_hang_den: "Ngày đến" / "Arrival date" row. dd/MM/yyyy. Example: "13/12/2026".
 
-        - dia_diem_luu_kho: "Địa điểm lưu kho" / "Warehouse code" row. Example: "06DSED1".
+        - dia_diem_luu_kho: The warehouse/storage location code on the arrival notice.
+          Read the token that comes IMMEDIATELY AFTER the warehouse label:
+            * UPS template — the label is EXACTLY:
+                "Địa điểm lưu kho (mã kho UPS HCM):"
+            * DHL / other templates — the label is "Địa điểm lưu kho:"
+          UPS notices put THREE codes on the SAME line, in this exact left-to-right order:
+            "Địa điểm lưu kho (mã kho UPS HCM): <WAREHOUSE_CODE> - Địa điểm dỡ hàng
+             (cảng dỡ hàng HCM): <PORT> - Mã truyền điện tử: <E_CODE>"
+          You MUST output <WAREHOUSE_CODE> — the token right after
+          "lưu kho (mã kho UPS HCM):".
+          ⚠ NEVER output <E_CODE> (the token after "Mã truyền điện tử:") — that is the
+            electronic-transmission code, a DIFFERENT field. And NEVER output <PORT> (the
+            token after "Địa điểm dỡ hàng", that belongs to dia_diem_do_hang).
+          ⚠ On this UPS layout <WAREHOUSE_CODE> is the FULL, LONGER code (letters+digits,
+            with an extra trailing suffix); <E_CODE> is a SHORTER code that often looks like
+            a PREFIX of <WAREHOUSE_CODE> — do NOT be fooled, it is the wrong field.
+          Output the FULL code exactly as printed after "Địa điểm lưu kho", including its
+          trailing suffix. Read the REAL code on THIS notice — never output an example value.
 
-        - phuong_tien_vc: "Phương tiện vận chuyển" / "Transportation code" row. Example:
-          "LD0561". Return ONLY the code shown (no date — the Rust automation appends the
-          date later).
+        - phuong_tien_vc: The flight / transport code ACTUALLY printed on THIS arrival notice.
+          It appears after wording like "Phương tiện vận chuyển", "Transportation code",
+          "chuyến bay số" or "theo chuyến bay số" (UPS notices use "chuyến bay số: <code>").
+          Return ONLY the raw code exactly as printed on this notice (no date, no formatting).
+          ⚠ Read the REAL code on THIS notice — do NOT output any example value; each shipment
+          differs (DHL ≈ "LDxxxx", UPS ≈ "5Xxxxx", etc.).
 
         - dia_diem_do_hang: "Địa điểm dỡ hàng" / "Unloading area" row. Example: "VNSGN".
 
@@ -125,6 +157,28 @@ public final class EcusExtractionPromptImport {
           in the notice (sometimes labeled "Ngày khởi hành dự kiến"). dd/MM/yyyy.
           If NOT present in the notice, return null — the Rust side will fallback to
           (ngay_hang_den + 3 calendar days).
+
+        ─────────── LINE ITEMS (danh sách dòng hàng — tu SCI) ───────────
+
+        - items: Extract EVERY product row from the Commercial Invoice (SCI) into an array.
+          In the SAMTEC layout each product's Quantity, Country of Origin, Unit Price and
+          Total Price are on the SAME horizontal line as that row's Part Number; the
+          description text is just below. For EACH row return one item object:
+            * part_number: the product/part code on that row ("Part Number"/"Customer Part #"/
+              "Cust P/No.", e.g. "C-281-2830-L-.VN", "TST-20-D-.VN"). For IMPORT this is the
+              lookup key — copy it EXACTLY as printed.
+            * description_of_goods: the goods description for that row ("METAL STAMPING/PINS",
+              "PLASTIC HOUSINGS", "PRINTED CIRCUIT CONNECTOR"...).
+            * so_luong: the Quantity number on that SAME row (drop any PCS/PCE unit; a wrapped
+              "397800" then "PCS" → 397800).
+            * don_gia: the Unit Price on that SAME row (e.g. 0.0090).
+            * currency: the currency of the prices (e.g. "USD").
+            * tri_gia: the Total Price on that SAME row (the RIGHT-MOST money column, NOT the
+              Unit Price).
+            * xuat_xu: the Country of Origin / COO code on that SAME row (US/CN/MY/TW/JP...),
+              NOT the License #/ECCN # (C33/EAR99).
+          Keep each row's values with its OWN part — never borrow from the row above/below.
+          Return EVERY row.
 
         ─────────── SHARED / COMPUTED ───────────
 
@@ -135,6 +189,9 @@ public final class EcusExtractionPromptImport {
           case per the arrival notice branding). If the AWB is FedEx/UPS, use those.
 
         - freight: If the SCI has a "Freight" line, return it; otherwise 0.0.
+
+        (LƯU Ý: KHÔNG cần trả tọa độ/bounding box nữa. Việc định vị trên AWB scan do PaddleOCR
+         + backend lo. Model CHỈ cần trả GIÁ TRỊ chính xác.)
 
         REMINDERS:
           - Dates: always dd/MM/yyyy.
@@ -182,7 +239,25 @@ public final class EcusExtractionPromptImport {
             "dia_diem_luu_kho":   {"type": ["string","null"]},
             "phuong_tien_vc":     {"type": ["string","null"]},
             "dia_diem_do_hang":   {"type": ["string","null"]},
-            "dia_diem_xep_hang":  {"type": ["string","null"]}
+            "dia_diem_xep_hang":  {"type": ["string","null"]},
+
+            "items": {
+              "type": "array",
+              "description": "Every product row from the SCI invoice",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "part_number":          {"type": "string"},
+                  "description_of_goods": {"type": ["string","null"]},
+                  "so_luong":             {"type": "number"},
+                  "don_gia":              {"type": ["number","null"]},
+                  "currency":             {"type": ["string","null"]},
+                  "tri_gia":              {"type": ["number","null"]},
+                  "xuat_xu":              {"type": ["string","null"]}
+                },
+                "required": ["part_number","so_luong"]
+              }
+            }
           },
           "required": [
             "invoice_no","carrier","so_van_don",
